@@ -1,0 +1,121 @@
+name: signature-guard
+
+# حارس التوقيع لمِصراف: كل أصل APK في الإصدار لازم يكون موقّع v2 + v3
+# بختم مِصراف بالظبط. أي واحدة تغيب → رفض و exit 1 (مش تحذير)، والإصدار يرجع draft.
+#
+# السجل المركزي: https://github.com/AbdoAlaa2025/release-registry/blob/main/signing-fingerprints.json
+# مبدأ مهم: لو مقدرناش نقرا صيغة apksigner أو البصمة، بنرفض — مش بنعدّي واحنا مش متأكدين.
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "اسم الإصدار اللي يتفحص"
+        required: true
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: signature-guard-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    if: github.event_name != 'release' || github.event.release.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REL_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      PKG: com.aladdinadv.expensemanager
+      EXPECTED_SHA256: 21621280660cb49b79499228adf94e3ae65d803ddf9ed07ecad324e2a137f1e3
+      REGISTRY_URL: https://raw.githubusercontent.com/AbdoAlaa2025/release-registry/main/signing-fingerprints.json
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: السجل المركزي — لازم يطابق البصمة المكتوبة هنا
+        run: |
+          set -euo pipefail
+          curl -fsSL "$REGISTRY_URL" -o /tmp/fp.json
+          reg=$(jq -r --arg p "$PKG" '.apps[$p].sha256 // empty' /tmp/fp.json)
+          if [ -z "$reg" ]; then
+            echo "::error::الحزمة $PKG مش مسجّلة في السجل المركزي — مفيش نشر"
+            exit 1
+          fi
+          if [ "$reg" != "$EXPECTED_SHA256" ]; then
+            echo "::error::السجل بيقول $reg والحارس متوقع $EXPECTED_SHA256 — وقف واتأكد قبل أي نشر"
+            exit 1
+          fi
+          echo "السجل مطابق: $PKG · $reg"
+
+      - name: أدوات التوقيع
+        run: |
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$BT" ] || [ ! -x "$BT/apksigner" ]; then
+            echo "::error::مفيش apksigner على الـrunner — مش هعدّي من غير فحص"
+            exit 1
+          fi
+          echo "BT=$BT" >> "$GITHUB_ENV"
+          echo "استخدم: $BT/apksigner"
+
+      - name: نزّل كل أصول الإصدار
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/apk
+          gh release download "$REL_TAG" --pattern '*.apk' --dir /tmp/apk
+          shopt -s nullglob
+          files=(/tmp/apk/*.apk)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::الإصدار $REL_TAG مفيهوش أي APK — مفيش حاجة تتنشر"
+            exit 1
+          fi
+          ls -l /tmp/apk
+
+      - name: فحص كل أصل: v2 · v3 · البصمة · الباكدج
+        run: |
+          set -euo pipefail
+          rc=0
+          shopt -s nullglob
+          for f in /tmp/apk/*.apk; do
+            echo "— $(basename "$f")"
+            out=$("$BT/apksigner" verify --verbose --print-certs "$f" 2>&1) || { echo "::error::apksigner رفض $(basename "$f")"; echo "$out"; rc=1; continue; }
+            echo "$out" | sed -n '1,12p'
+
+            v2=$(printf '%s\n' "$out" | sed -nE 's/.*Verified using v2 scheme.*: (true|false).*/\1/p' | head -1)
+            v3=$(printf '%s\n' "$out" | sed -nE 's/.*Verified using v3 scheme.*: (true|false).*/\1/p' | head -1)
+            digest=$(printf '%s\n' "$out" | sed -nE 's/.*certificate SHA-256 digest: ([0-9a-fA-F]+).*/\1/p' | head -1 | tr 'A-F' 'a-f')
+
+            # لو الصيغة اتغيرت ومقدرناش نقرا → رفض، مش تعدية.
+            if [ -z "${v2:-}" ] || [ -z "${v3:-}" ]; then
+              echo "::error::مقدرتش أقرا نتيجة v2/v3 من apksigner (الصيغة مختلفة) — برفض بدل ما أعدّي وأنا مش متأكد"
+              rc=1; continue
+            fi
+            if [ -z "${digest:-}" ]; then
+              echo "::error::مقدرتش أقرا بصمة الشهادة SHA-256 من apksigner — برفض"
+              rc=1; continue
+            fi
+
+            [ "$v2" = "true" ] || { echo "::error::$(basename "$f") مش موقّع v2"; rc=1; }
+            [ "$v3" = "true" ] || { echo "::error::$(basename "$f") مش موقّع v3"; rc=1; }
+            if [ "$digest" != "$EXPECTED_SHA256" ]; then
+              echo "::error::ختم مختلف في $(basename "$f"): $digest مش $EXPECTED_SHA256"
+              rc=1
+            fi
+
+            pkg=$("$BT/aapt2" dump badging "$f" 2>/dev/null | sed -nE "s/package: name='([^']+)'.*/\1/p" | head -1)
+            if [ "$pkg" != "$PKG" ]; then
+              echo "::error::الباكدج في $(basename "$f") هو '$pkg' مش $PKG"
+              rc=1
+            fi
+            echo "   v2=$v2 v3=$v3 · ختم ${digest:0:16}… · باكدج $pkg"
+          done
+          exit $rc
+
+      - name: رجّع الإصدار draft لو الحارس رفض
+        if: failure() && env.REL_TAG != ''
+        run: |
+          gh release edit "$REL_TAG" --draft && echo "::error::الإصدار $REL_TAG رجع draft — مش منشور لحد ما التوقيع يتصلح"
