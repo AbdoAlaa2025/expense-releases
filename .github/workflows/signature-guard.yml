@@ -75,7 +75,7 @@ jobs:
           fi
           ls -l /tmp/apk
 
-      - name: فحص كل أصل: v2 · v3 · البصمة · الباكدج
+      - name: "فحص كل أصل — v2 · v3 · البصمة · الباكدج"
         run: |
           set -euo pipefail
           rc=0
